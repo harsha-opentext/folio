@@ -4,6 +4,7 @@ import UIKit
 /// Live Folio stats. Honest scope: these are Folio's own process metrics —
 /// iOS does not expose other apps' or whole-system CPU/memory totals.
 struct StatsView: View {
+    @Environment(AudiobookEngine.self) private var engine
     @Environment(\.dismiss) private var dismiss
     let palette: ThemePalette
     var books: [BookRecord] = []
@@ -35,6 +36,10 @@ struct StatsView: View {
                     row("Last sentence", synth.lastAudioSeconds > 0
                         ? String(format: "%.1fs audio in %.2fs (%.1f×)", synth.lastAudioSeconds, synth.lastSynthSeconds, synth.lastAudioSeconds / max(0.001, synth.lastSynthSeconds))
                         : "—")
+                }
+                Section("Mac Renderer") {
+                    row("Status", engine.macClient.statusLine)
+                    row("This book renders on", engine.renderSource.displayName)
                 }
                 Section("Storage") {
                     NavigationLink {
@@ -273,13 +278,35 @@ struct RenderStorageView: View {
                             Text(book.title)
                                 .font(.subheadline.weight(.medium))
                                 .lineLimit(1)
-                            Text("\(entry?.pages ?? 0) pages rendered · \(formatBytes(entry?.bytes ?? 0))")
+                            Text("\(entry?.pages ?? 0) pages · \(formatBytes(entry?.bytes ?? 0)) (iPhone \(entry?.phonePages ?? 0) · Mac \(entry?.macPages ?? 0))")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(palette.swiftUISecondaryText)
                         }
                         Spacer()
-                        Button(role: .destructive) {
-                            pendingRemoval = book
+                        Menu {
+                            Button(role: .destructive) { pendingRemoval = book } label: {
+                                Label("Remove All Renders", systemImage: "trash")
+                            }
+                            Button(role: .destructive) {
+                                Task {
+                                    let freed = await engine.removeRenders(forBookID: book.id, source: .phone)
+                                    lastFreedMessage = "Freed \(formatBytes(freed)) of iPhone renders from “\(book.title)”."
+                                    await refresh()
+                                }
+                            } label: {
+                                Label("Remove iPhone Renders", systemImage: "iphone")
+                            }
+                            .disabled((entry?.phoneBytes ?? 0) == 0)
+                            Button(role: .destructive) {
+                                Task {
+                                    let freed = await engine.removeRenders(forBookID: book.id, source: .mac)
+                                    lastFreedMessage = "Freed \(formatBytes(freed)) of Mac renders from “\(book.title)”."
+                                    await refresh()
+                                }
+                            } label: {
+                                Label("Remove Mac Renders", systemImage: "laptopcomputer")
+                            }
+                            .disabled((entry?.macBytes ?? 0) == 0)
                         } label: {
                             Image(systemName: "trash")
                         }

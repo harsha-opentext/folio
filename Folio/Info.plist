@@ -11,6 +11,12 @@
 	<array>
 		<string>com.harsha.folio.render-book</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Folio connects to the Folio Renderer helper on your Mac over your local network to render narration audio.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_folio-render._tcp</string>
+	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<false/>
 	<key>CFBundleDocumentTypes</key>

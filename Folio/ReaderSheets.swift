@@ -357,8 +357,12 @@ struct BookRenderProgressSheet: View {
     let palette: ThemePalette
 
     @State private var renderBytes: UInt64 = 0
+    @State private var pairingCodeInput = ""
+    @State private var confirmRemoveSource: RenderSource?
     @State private var confirmRemoveRenders = false
     @State private var freedMessage: String?
+    @State private var showMacNotFoundAlert = false
+    @State private var pendingMacRenderAfterPairing = false
 
     var body: some View {
         NavigationStack {
@@ -403,6 +407,50 @@ struct BookRenderProgressSheet: View {
                 }
 
                 Section {
+                    Picker("Render on", selection: Binding(
+                        get: { engine.renderSource },
+                        set: { engine.setRenderSource($0) }
+                    )) {
+                        ForEach(RenderSource.allCases) { source in
+                            Text(source.displayName).tag(source)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    HStack {
+                        Image(systemName: engine.macClient.isAvailable ? "laptopcomputer.and.iphone" : "laptopcomputer.slash")
+                            .foregroundStyle(engine.macClient.isAvailable ? .green : .secondary)
+                        Text(engine.macClient.statusLine)
+                            .font(.caption)
+                            .foregroundStyle(palette.swiftUISecondaryText)
+                    }
+                    if engine.renderSource == .mac, case .pairingRejected = engine.macClient.status {
+                        HStack {
+                            TextField("Pairing code", text: $pairingCodeInput)
+                                .keyboardType(.numberPad)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Pair") {
+                                Task {
+                                    await engine.macClient.setPairingCode(pairingCodeInput)
+                                    if pendingMacRenderAfterPairing, engine.macClient.isAvailable {
+                                        pendingMacRenderAfterPairing = false
+                                        engine.startWholeBookRender()
+                                    }
+                                }
+                            }
+                            .buttonStyle(.glassProminent)
+                            .disabled(pairingCodeInput.count < 6)
+                        }
+                    }
+                    Text("Rendered: \(engine.phoneRenderedPageCount) pages on iPhone · \(engine.macRenderedPageCount) pages on Mac. Playback prefers Mac-rendered audio when present.")
+                        .font(.caption)
+                        .foregroundStyle(palette.swiftUISecondaryText)
+                } header: {
+                    Text("Render Source")
+                } footer: {
+                    Text("Mac rendering runs Kokoro on your Mac (no phone CPU cap) via the Folio Renderer helper on the same Wi-Fi, or directly when your Mac is nearby. Phone and Mac renders are stored separately.")
+                }
+
+                Section {
                     Button(role: .destructive) {
                         confirmRemoveRenders = true
                     } label: {
@@ -412,6 +460,20 @@ struct BookRenderProgressSheet: View {
                     }
                     .buttonStyle(.glass)
                     .disabled(renderBytes == 0 && engine.renderedPageCount == 0)
+                    HStack(spacing: 10) {
+                        Button(role: .destructive) { confirmRemoveSource = .phone } label: {
+                            Label("Remove iPhone Renders", systemImage: "iphone")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glass)
+                        .disabled(engine.phoneRenderedPageCount == 0)
+                        Button(role: .destructive) { confirmRemoveSource = .mac } label: {
+                            Label("Remove Mac Renders", systemImage: "laptopcomputer")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glass)
+                        .disabled(engine.macRenderedPageCount == 0)
+                    }
                     if let freedMessage {
                         Text(freedMessage)
                             .font(.caption)
@@ -448,8 +510,14 @@ struct BookRenderProgressSheet: View {
                 }
             }
             .task {
+                engine.macClient.startDiscovery()
                 engine.refreshRenderProgress()
                 await refreshRenderBytes()
+            }
+            .alert("Mac Not Found", isPresented: $showMacNotFoundAlert) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("Start the Folio Renderer on your Mac with ./run.sh in ~/projects/Folio/MacRenderer, and make sure your iPhone and Mac are on the same Wi-Fi or near each other.")
             }
             .confirmationDialog(
                 "Remove renders for “\(bookTitle)”?",
@@ -467,6 +535,26 @@ struct BookRenderProgressSheet: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Rendering will stop and rendered narration for this book will be deleted. The book and your reading position stay.")
+            }
+            .confirmationDialog(
+                "Remove \(confirmRemoveSource?.displayName ?? "") renders?",
+                isPresented: Binding(
+                    get: { confirmRemoveSource != nil },
+                    set: { if !$0 { confirmRemoveSource = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Remove", role: .destructive) {
+                    if let source = confirmRemoveSource {
+                        Task {
+                            guard let bookID = pages.first?.id.bookID else { return }
+                            let freed = await engine.removeRenders(forBookID: bookID, source: source)
+                            freedMessage = "Freed \(ByteCountFormatter.string(fromByteCount: Int64(freed), countStyle: .file))."
+                            await refreshRenderBytes()
+                        }
+                    }
+                    confirmRemoveSource = nil
+                }
+                Button("Cancel", role: .cancel) { confirmRemoveSource = nil }
             }
         }
         .presentationDetents([.medium, .large])
@@ -494,44 +582,91 @@ struct BookRenderProgressSheet: View {
 
     @ViewBuilder
     private var controls: some View {
-        HStack(spacing: 10) {
+        Group {
             switch engine.bookRenderState {
             case .running:
-                Button {
-                    engine.pauseWholeBookRender()
-                } label: {
-                    Label("Pause", systemImage: "pause.fill")
-                        .frame(maxWidth: .infinity)
+                HStack(spacing: 10) {
+                    Button {
+                        engine.pauseWholeBookRender()
+                    } label: {
+                        Label("Pause", systemImage: "pause.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glassProminent)
+                    Button(role: .destructive) {
+                        engine.cancelWholeBookRender()
+                    } label: {
+                        Label("Cancel", systemImage: "xmark")
+                    }
+                    .buttonStyle(.glass)
                 }
-                .buttonStyle(.glassProminent)
-                Button(role: .destructive) {
-                    engine.cancelWholeBookRender()
-                } label: {
-                    Label("Cancel", systemImage: "xmark")
-                }
-                .buttonStyle(.glass)
-            case .paused, .cancelled, .failed:
-                Button {
-                    engine.startWholeBookRender()
-                } label: {
-                    Label("Resume Rendering", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.glassProminent)
-            case .idle:
-                Button {
-                    engine.startWholeBookRender()
-                } label: {
-                    Label("Render Whole Book", systemImage: "waveform")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.glassProminent)
             case .completed:
                 Label("Complete", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                     .frame(maxWidth: .infinity)
+            case .idle, .paused, .cancelled, .failed:
+                VStack(spacing: 10) {
+                    Button {
+                        renderFromMac()
+                    } label: {
+                        Label(macButtonTitle, systemImage: "laptopcomputer")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glassProminent)
+                    Button {
+                        engine.setRenderSource(.phone)
+                        engine.startWholeBookRender()
+                    } label: {
+                        Label(phoneButtonTitle, systemImage: "iphone")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glass)
+                }
             }
         }
         .tint(palette.swiftUIAccent)
+    }
+
+    private var macButtonTitle: String {
+        engine.bookRenderState == .idle ? "Render from Mac" : "Resume from Mac"
+    }
+
+    private var phoneButtonTitle: String {
+        engine.bookRenderState == .idle ? "Render on iPhone" : "Resume on iPhone"
+    }
+
+    /// One tap: switch this book to Mac rendering and start. No
+    /// pairing code in the normal flow — discovery + hello is enough.
+    /// Only if the helper was started with --require-pairing and
+    /// rejects us does the code entry appear (Render Source section),
+    /// starting automatically once pairing succeeds. If no Mac is
+    /// found, say exactly how to start the helper.
+    private func renderFromMac() {
+        engine.setRenderSource(.mac)
+        engine.macClient.startDiscovery()
+        if engine.macClient.isAvailable {
+            engine.startWholeBookRender()
+            return
+        }
+        switch engine.macClient.status {
+        case .paired:
+            engine.startWholeBookRender()
+        case .pairingRejected:
+            pendingMacRenderAfterPairing = true
+        case .found, .unreachable, .searching, .notFound:
+            // Give discovery/hello a moment, then start, reveal the
+            // code entry (only on pairing rejection), or explain.
+            Task {
+                await engine.macClient.verifyPairing()
+                try? await Task.sleep(for: .seconds(2))
+                if engine.macClient.isAvailable {
+                    engine.startWholeBookRender()
+                } else if case .pairingRejected = engine.macClient.status {
+                    pendingMacRenderAfterPairing = true
+                } else if engine.macClient.discoveredName == nil {
+                    showMacNotFoundAlert = true
+                }
+            }
+        }
     }
 }

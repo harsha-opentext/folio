@@ -58,8 +58,61 @@ final class AudiobookEngine {
 
     var autoTurnPages: Bool = true
     var lookaheadPageCount: Int = 3
-    /// Kokoro af_heart is the only narrator voice.
-    let activeVoiceIdentifier = "kokoro-v1.0-af_heart"
+    /// Kokoro af_heart is the only narrator voice, on phone or Mac.
+    let activeVoiceIdentifier = PageAudioCache.phoneVoiceIdentifier
+    let macClient = MacRenderClient.shared
+    /// Per-book render source choice, persisted across launches.
+    private(set) var renderSource: RenderSource = .phone
+
+    func setRenderSource(_ source: RenderSource) {
+        renderSource = source
+        if let bookID = pages.first?.id.bookID {
+            UserDefaults.standard.set(source.rawValue, forKey: "folio.renderSource.\(bookID.uuidString)")
+        }
+        if source == .mac { macClient.startDiscovery() }
+        refreshRenderProgress()
+        scheduleLookahead(from: currentPageIndex)
+    }
+
+    private func loadRenderSource(forBookID bookID: UUID?) {
+        guard let bookID,
+              let raw = UserDefaults.standard.string(forKey: "folio.renderSource.\(bookID.uuidString)"),
+              let source = RenderSource(rawValue: raw) else {
+            renderSource = .phone
+            return
+        }
+        renderSource = source
+        if source == .mac { macClient.startDiscovery() }
+    }
+
+    /// Voice namespace new renders should go to for the chosen source.
+    /// Mac chosen but unavailable falls back to phone for live playback
+    /// continuity; whole-book rendering reports the error instead.
+    private var effectiveRenderVoiceID: String {
+        if renderSource == .mac, macClient.isAvailable {
+            return PageAudioCache.macVoiceIdentifier
+        }
+        return PageAudioCache.phoneVoiceIdentifier
+    }
+
+    private func macRendererClosure() -> PageAudioCache.MacPageRenderer? {
+        guard renderSource == .mac, macClient.isAvailable else { return nil }
+        let client = macClient
+        let title = bookTitle
+        return { page, onProgress in
+            try await client.renderPage(page: page, bookTitle: title, onProgress: onProgress)
+        }
+    }
+
+    /// Playback prefers Mac-rendered audio when present, then phone.
+    private func preferredArtifact(for page: BookPage) async -> PageAudioArtifact? {
+        if let mac = await audioCache.cachedArtifactIfAvailable(
+            for: page, voiceIdentifier: PageAudioCache.macVoiceIdentifier) {
+            return mac
+        }
+        return await audioCache.cachedArtifactIfAvailable(
+            for: page, voiceIdentifier: PageAudioCache.phoneVoiceIdentifier)
+    }
 
     /// Called when the current page finishes playing and auto-turn advances to the next page.
     var onRequestPageChange: ((Int) -> Void)?
@@ -131,7 +184,9 @@ final class AudiobookEngine {
             synthesisProgress.removeAll()
             cacheStatuses.removeAll()
             renderBookID = newBookID
+            loadRenderSource(forBookID: newBookID)
         }
+        macClient.startDiscovery()
         scheduleLookahead(from: self.currentPageIndex)
         refreshRenderProgress()
     }
@@ -230,7 +285,8 @@ final class AudiobookEngine {
         guard pages.indices.contains(pageIndex) else { return }
         currentPageIndex = pageIndex
         let page = pages[pageIndex]
-        let voiceID = activeVoiceIdentifier
+        let voiceID = effectiveRenderVoiceID
+        let renderer = macRendererClosure()
         let language = bookLanguage
 
         loadAndPlayTask?.cancel()
@@ -244,13 +300,19 @@ final class AudiobookEngine {
             guard let self else { return }
             do {
                 self.cacheStatuses[page.id] = .synthesizing
-                let artifact = try await self.audioCache.artifact(
-                    for: page,
-                    voiceIdentifier: voiceID,
-                    language: language,
-                    priority: .userInitiated,
-                    onProgress: self.progressHandler()
-                )
+                let artifact: PageAudioArtifact
+                if let preferred = await self.preferredArtifact(for: page) {
+                    artifact = preferred
+                } else {
+                    artifact = try await self.audioCache.artifact(
+                        for: page,
+                        voiceIdentifier: voiceID,
+                        language: language,
+                        priority: .userInitiated,
+                        macRenderer: renderer,
+                        onProgress: self.progressHandler()
+                    )
+                }
                 try Task.checkCancellation()
 
                 self.cacheStatuses[page.id] = .ready
@@ -391,7 +453,8 @@ final class AudiobookEngine {
     func scheduleLookahead(from pageIndex: Int) {
         guard !pages.isEmpty else { return }
         let snapshot = pages
-        let voiceID = activeVoiceIdentifier
+        let voiceID = effectiveRenderVoiceID
+        let renderer = macRendererClosure()
         let language = bookLanguage
         let lookahead = lookaheadPageCount
 
@@ -401,7 +464,8 @@ final class AudiobookEngine {
                 from: pageIndex,
                 lookaheadCount: lookahead,
                 voiceIdentifier: voiceID,
-                language: language
+                language: language,
+                macRenderer: renderer
             ) { [weak self] key, status in
                 Task { @MainActor [weak self] in
                     self?.cacheStatuses[key] = status
@@ -441,7 +505,7 @@ final class AudiobookEngine {
     /// re-render). Book, EPUB, and reading position are untouched.
     /// Returns bytes freed.
     @discardableResult
-    func removeRenders(forBookID bookID: UUID) async -> UInt64 {
+    func removeRenders(forBookID bookID: UUID, source: RenderSource? = nil) async -> UInt64 {
         let isCurrentBook = renderBookID == bookID || pages.first?.id.bookID == bookID
         if isCurrentBook {
             bookRenderTask?.cancel()
@@ -456,7 +520,9 @@ final class AudiobookEngine {
             cacheStatuses = cacheStatuses.filter { $0.key.bookID != bookID }
             synthesisProgress = synthesisProgress.filter { $0.key.bookID != bookID }
         }
-        return await audioCache.removeRenders(forBookID: bookID)
+        let freed = await audioCache.removeRenders(forBookID: bookID, source: source)
+        if isCurrentBook { refreshRenderProgress() }
+        return freed
     }
 
     /// Remove every book's rendered audio. Returns bytes freed.
@@ -489,6 +555,8 @@ final class AudiobookEngine {
         }
     }
 
+    private(set) var macRenderedPageCount = 0
+    private(set) var phoneRenderedPageCount = 0
     var renderedPageCount: Int {
         pages.filter { cacheStatuses[$0.id] == .ready }.count
     }
@@ -517,9 +585,14 @@ final class AudiobookEngine {
     /// Re-scan disk cache so whole-book progress is accurate on open.
     func refreshRenderProgress() {
         let snapshot = pages
-        let voiceID = activeVoiceIdentifier
         Task {
-            let cached = await audioCache.cachedPageKeys(pages: snapshot, voiceIdentifier: voiceID)
+            let macCached = await audioCache.cachedPageKeys(
+                pages: snapshot, voiceIdentifier: PageAudioCache.macVoiceIdentifier)
+            let phoneCached = await audioCache.cachedPageKeys(
+                pages: snapshot, voiceIdentifier: PageAudioCache.phoneVoiceIdentifier)
+            let cached = macCached.union(phoneCached)
+            macRenderedPageCount = macCached.count
+            phoneRenderedPageCount = phoneCached.count
             for page in snapshot where cached.contains(page.id) {
                 cacheStatuses[page.id] = .ready
             }
@@ -540,7 +613,12 @@ final class AudiobookEngine {
         let snapshot = pages
         let start = currentPageIndex
         let ordered = Array(snapshot[start...]) + Array(snapshot[..<start])
-        let voiceID = activeVoiceIdentifier
+        if renderSource == .mac, !macClient.isAvailable {
+            bookRenderState = .failed(MacRenderError.notDiscovered.localizedDescription)
+            return
+        }
+        let voiceID = PageAudioCache.voiceIdentifier(for: renderSource)
+        let renderer = macRendererClosure()
         let language = bookLanguage
         let handler = progressHandler()
         bookRenderTask = Task { [weak self] in
@@ -556,7 +634,9 @@ final class AudiobookEngine {
                 do {
                     _ = try await self.audioCache.artifact(
                         for: page, voiceIdentifier: voiceID, language: language,
-                        priority: .utility, gentle: true, onProgress: handler)
+                        priority: .utility, gentle: true, macRenderer: renderer,
+                        onProgress: handler)
+                    self.refreshRenderProgress()
                     self.cacheStatuses[page.id] = .ready
                 } catch is CancellationError {
                     return
