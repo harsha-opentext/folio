@@ -54,3 +54,19 @@ The Kokoro model files are **not** in this repository (the FP32 model alone is
 
 First play takes a few seconds while Kokoro loads and renders page one;
 after that, pages are cached on disk and play instantly.
+
+## Deploy to iPhone (no Xcode Run)
+
+Signing only works inside the macOS GUI login session (keychain unlocked
+there); over SSH codesign fails with `errSecInternalComponent`. So deploys
+run through a LaunchAgent in the GUI session:
+
+1. One-time: install `com.harsha.folio-deploy` LaunchAgent pointing at
+   `~/projects/Folio/deploy.sh` (see git history / Scarlett's notes).
+2. Deploy: `launchctl kickstart gui/501/com.harsha.folio-deploy`
+   (works over SSH), then watch `/tmp/folio-deploy.log`.
+3. `deploy.sh` builds for the paired iPhone, installs via
+   `devicectl device install app`, and launches `com.harsha.folio`.
+
+Requirements: Mac awake and logged in, iPhone paired/available in
+`xcrun devicectl list devices`.

@@ -20,6 +20,17 @@ enum FolioAudioLog {
 /// Renders each page sentence-by-sentence via Kokoro v1.0 (sherpa-onnx, af_heart) into a single Int16 .caf
 /// file + JSON timing map, keeping current + next N pages pre-rendered and pruning old files via LRU.
 actor PageAudioCache {
+    /// Cache namespaces: phone-rendered and Mac-rendered audio for the
+    /// same page coexist because the voice identifier is part of the
+    /// cache file stem. Playback prefers the Mac namespace when present.
+    static let phoneVoiceIdentifier = "kokoro-v1.0-af_heart"
+    static let macVoiceIdentifier = "mac-kokoro-v1.0-af_heart"
+    static func voiceIdentifier(for source: RenderSource) -> String {
+        source == .mac ? macVoiceIdentifier : phoneVoiceIdentifier
+    }
+    /// Fetches a whole page of Mac-rendered sentences (progress: done,total).
+    typealias MacPageRenderer = @Sendable (BookPage, @escaping @Sendable (Int, Int) -> Void) async throws -> [MacRenderedSentence]
+
     private struct CacheLookupKey: Hashable {
         let pageKey: PageKey
         let voiceIdentifier: String
@@ -114,6 +125,7 @@ actor PageAudioCache {
         language: String,
         priority: TaskPriority = .userInitiated,
         gentle: Bool = false,
+        macRenderer: MacPageRenderer? = nil,
         onProgress: ProgressHandler? = nil
     ) async throws -> PageAudioArtifact {
         let hash = Self.hashText(page.text)
@@ -158,6 +170,7 @@ actor PageAudioCache {
                 fileStem: baseName,
                 directory: dir,
                 gentle: gentle,
+                macRenderer: macRenderer,
                 onProgress: { [weak self] fraction, done, total in
                     Task { await self?.reportProgress(key: key, fraction: fraction, done: done, total: total) }
                 }
@@ -185,6 +198,7 @@ actor PageAudioCache {
         lookaheadCount: Int,
         voiceIdentifier: String,
         language: String,
+        macRenderer: MacPageRenderer? = nil,
         onStatusChanged: @escaping @Sendable (PageKey, PageCacheStatus) -> Void,
         onProgress: ProgressHandler? = nil
     ) {
@@ -215,6 +229,7 @@ actor PageAudioCache {
                         voiceIdentifier: voiceIdentifier,
                         language: language,
                         priority: offset == 0 ? .userInitiated : .utility,
+                        macRenderer: macRenderer,
                         onProgress: onProgress
                     )
                     onStatusChanged(page.id, .ready)
@@ -238,6 +253,14 @@ actor PageAudioCache {
     struct RenderStorage: Sendable {
         var pages = 0
         var bytes: UInt64 = 0
+        var phonePages = 0
+        var phoneBytes: UInt64 = 0
+        var macPages = 0
+        var macBytes: UInt64 = 0
+    }
+
+    private static func voiceHash(for voiceIdentifier: String) -> String {
+        String(hashText(voiceIdentifier).prefix(8))
     }
 
     /// Per-book rendered page counts + cache bytes, scanned from disk.
@@ -249,10 +272,21 @@ actor PageAudioCache {
         for url in files {
             let name = url.lastPathComponent
             guard name.count > 36, let bookID = UUID(uuidString: String(name.prefix(36))) else { continue }
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            result[bookID, default: RenderStorage()].bytes += UInt64(max(0, size))
+            let size = UInt64(max(0, (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))
+            result[bookID, default: RenderStorage()].bytes += size
+            let isMac = name.contains("_\(Self.voiceHash(for: Self.macVoiceIdentifier))_")
+            if isMac {
+                result[bookID, default: RenderStorage()].macBytes += size
+            } else {
+                result[bookID, default: RenderStorage()].phoneBytes += size
+            }
             if url.pathExtension == "caf", !name.contains(".tmp.") {
                 result[bookID, default: RenderStorage()].pages += 1
+                if isMac {
+                    result[bookID, default: RenderStorage()].macPages += 1
+                } else {
+                    result[bookID, default: RenderStorage()].phonePages += 1
+                }
             }
         }
         return result
@@ -262,15 +296,25 @@ actor PageAudioCache {
     /// synthesis for that book first. Returns bytes freed. The book/EPUB
     /// and reading position are untouched — only the render cache.
     @discardableResult
-    func removeRenders(forBookID bookID: UUID) -> UInt64 {
-        for (key, task) in inFlightTasks where key.pageKey.bookID == bookID {
+    /// source == nil removes both phone- and Mac-rendered audio.
+    func removeRenders(forBookID bookID: UUID, source: RenderSource? = nil) -> UInt64 {
+        let voiceID = source.map { Self.voiceIdentifier(for: $0) }
+        for (key, task) in inFlightTasks
+        where key.pageKey.bookID == bookID && (voiceID == nil || key.voiceIdentifier == voiceID) {
             task.cancel()
             inFlightTasks[key] = nil
         }
-        memoryIndex = memoryIndex.filter { $0.key.pageKey.bookID != bookID }
-        progressHandlers = progressHandlers.filter { $0.key.pageKey.bookID != bookID }
-        lastProgress = lastProgress.filter { $0.key.pageKey.bookID != bookID }
-        return deleteCacheFiles(prefix: bookID.uuidString)
+        memoryIndex = memoryIndex.filter {
+            $0.key.pageKey.bookID != bookID || (voiceID != nil && $0.key.voiceIdentifier != voiceID)
+        }
+        progressHandlers = progressHandlers.filter {
+            $0.key.pageKey.bookID != bookID || (voiceID != nil && $0.key.voiceIdentifier != voiceID)
+        }
+        lastProgress = lastProgress.filter {
+            $0.key.pageKey.bookID != bookID || (voiceID != nil && $0.key.voiceIdentifier != voiceID)
+        }
+        let marker = voiceID.map { "_\(Self.voiceHash(for: $0))_" }
+        return deleteCacheFiles(prefix: bookID.uuidString, containing: marker)
     }
 
     /// Delete every book's rendered audio + timings. Returns bytes freed.
@@ -284,11 +328,12 @@ actor PageAudioCache {
         return deleteCacheFiles(prefix: nil)
     }
 
-    private func deleteCacheFiles(prefix: String?) -> UInt64 {
+    private func deleteCacheFiles(prefix: String?, containing marker: String? = nil) -> UInt64 {
         var freed: UInt64 = 0
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: cacheDirectory, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
-        for url in files where prefix == nil || url.lastPathComponent.hasPrefix(prefix!) {
+        for url in files where (prefix == nil || url.lastPathComponent.hasPrefix(prefix!))
+            && (marker == nil || url.lastPathComponent.contains(marker!)) {
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if (try? FileManager.default.removeItem(at: url)) != nil {
                 freed += UInt64(max(0, size))
@@ -385,6 +430,7 @@ private enum PageSynthesizer {
         fileStem: String,
         directory: URL,
         gentle: Bool = false,
+        macRenderer: PageAudioCache.MacPageRenderer? = nil,
         onProgress: @escaping @Sendable (Double, Int, Int) -> Void = { _, _, _ in }
     ) async throws -> PageAudioArtifact {
         guard !page.sentences.isEmpty else {
@@ -403,10 +449,34 @@ private enum PageSynthesizer {
         var currentFrame: Int64 = 0
         var sentenceTimings: [SentenceTiming] = []
 
+        // Mac-rendered path: one job for the whole page, sentences come
+        // back as Int16 PCM. Timings/highlighting are computed here from
+        // exact durations, identical to the phone path.
+        var macSentences: [Int: MacRenderedSentence] = [:]
+        if let macRenderer {
+            let fetched = try await macRenderer(page) { done, total in
+                onProgress(total == 0 ? 0 : Double(done) / Double(total), done, total)
+            }
+            for (offset, sentence) in fetched.enumerated() {
+                macSentences[offset] = sentence
+            }
+            FolioAudioLog.log("mac-render fetched \(fetched.count) sentences")
+        }
+
         for (index, sentence) in page.sentences.enumerated() {
             try Task.checkCancellation()
 
-            let rendered = try await KokoroSynthesizer.shared.synthesize(text: sentence.text)
+            let rendered: KokoroSynthesizer.Output
+            if macRenderer != nil {
+                guard let mac = macSentences[index], !mac.pcmInt16.isEmpty else { continue }
+                rendered = KokoroSynthesizer.Output(
+                    samples: mac.pcmInt16.withUnsafeBytes { raw in
+                        raw.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32767.0 }
+                    },
+                    sampleRate: Int32(mac.sampleRate))
+            } else {
+                rendered = try await KokoroSynthesizer.shared.synthesize(text: sentence.text)
+            }
             guard !rendered.samples.isEmpty else { continue }
 
             if canonicalFormat == nil {
@@ -484,7 +554,7 @@ private enum PageSynthesizer {
             // between sentences so sustained rendering doesn't pin the
             // capped threads at 100% duty cycle. Live playback/lookahead
             // (gentle == false) never waits.
-            if gentle, index < page.sentences.count - 1 {
+            if gentle, macRenderer == nil, index < page.sentences.count - 1 {
                 try await Task.sleep(for: .milliseconds(150))
             }
 
